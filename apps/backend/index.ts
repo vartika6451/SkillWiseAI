@@ -4,6 +4,9 @@ import { scrapeGithub, GitHubApiError } from "./scrapers/github";
 import cors from "cors";
 import { prisma } from "./db";
 import { ai } from "./gemini";
+import { createInterviewConfigRouter } from "./interview-config/routes";
+import { createPrismaConfigStore } from "./interview-config/store";
+import { generateJsonWithGemini } from "./lib/gemini-json";
 import dotenv from "dotenv";
 import fs from "fs";
 import path from "path";
@@ -56,6 +59,14 @@ app.use((req, res, next) => {
 });
 
 // 3. Define Express routes
+app.use(
+    "/api/v1",
+    createInterviewConfigRouter({
+        store: createPrismaConfigStore(prisma),
+        generateJson: generateJsonWithGemini,
+    }),
+);
+
 app.get("/test", (req, res) => {
     return res.status(200).send("working");
 });
@@ -538,7 +549,7 @@ app.get("/api/v1/interview/:id", async (req, res) => {
     try {
         const interview = await prisma.interview.findUnique({
             where: { id },
-            include: { questions: true }
+            include: { questions: true, configuration: true }
         });
         if (!interview) {
             return res.status(404).json({ message: "Interview not found" });
@@ -787,6 +798,8 @@ function listRoutes(expressApp: express.Express) {
     } else {
         console.log("=== REGISTERED ROUTE ENDPOINTS ===");
         console.log("  [GET]  /test");
+        console.log("  [GET]  /api/v1/interview-config/options");
+        console.log("  [PUT]  /api/v1/interview/:interviewId/configuration");
         console.log("  [POST] /chat");
         console.log("  [POST] /api/v1/pre-interview");
         console.log("  [GET]  /api/v1/interview/:id");

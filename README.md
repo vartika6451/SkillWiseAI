@@ -109,6 +109,25 @@ sequenceDiagram
 
 ---
 
+## 🎯 Interview Configuration
+
+After the GitHub and resume step, candidates land on `/interview/:id/setup` and configure the interview before it starts:
+
+* **Target role**, **experience level**, **interview type**, **difficulty** (including Adaptive), **duration** (15, 30, 45 or 60 minutes) and a **technology stack** (14 presets plus custom entries).
+* The backend validates the configuration, then asks Gemini for an interview plan: topics to cover, opening questions, a per-question difficulty progression, a follow-up strategy and time per question. GitHub repositories and resume data are included when available.
+* The number of questions is derived from the interview type and duration, so a 60-minute mixed interview has more questions than a 15-minute one.
+* The plan is shown for review. **Start interview** then runs the live interview using the plan's topics, difficulty and question count.
+* If the AI cannot produce a valid plan, nothing is saved and the user can retry. No placeholder plan is generated.
+
+| Method | Endpoint | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/interview-config/options` | Selectable values, technology limits and question counts. |
+| `PUT` | `/api/v1/interview/:id/configuration` | Validate, generate the plan and save it. Returns `400` (validation), `404`, `409` (already started) or `502` (plan generation failed). |
+
+Data is stored in the `InterviewConfiguration` table and linked from `Interview.configurationId`.
+
+---
+
 ## 📁 Repository Structure
 
 This monorepo is managed by [Turborepo](https://turbo.build/) and [Bun](https://bun.sh/):
@@ -138,12 +157,17 @@ This monorepo is managed by [Turborepo](https://turbo.build/) and [Bun](https://
 Ensure you have [Bun](https://bun.sh/) installed on your machine.
 
 ### 2. Environment Variables
-Create a `.env` file inside the `apps/backend/` directory:
+Copy `apps/backend/.env.example` to `apps/backend/.env` and fill in the values:
 
-```env
-DATABASE_URL="postgresql://username:password@localhost:5432/ai_interviewer?schema=public"
-GEMINI_API_KEY="your-gemini-api-key-here"
-```
+| Variable | Required | Purpose |
+| :--- | :---: | :--- |
+| `DATABASE_URL` | Yes | PostgreSQL connection string used by Prisma. |
+| `GEMINI_API_KEY` | Yes | Google Gemini API key for plans, questions, assessments and resume parsing. |
+| `GEMINI_MODELS` | No | Comma-separated models tried in order for interview plans. Default `gemini-2.5-flash,gemini-2.0-flash`. |
+| `GITHUB_TOKEN` | No | Raises the GitHub API limit from 60 to 5,000 requests per hour. |
+| `PORT` | No | API server port. Default `3001`. |
+
+The frontend reads `VITE_BACKEND_URL` (default `http://localhost:3001`).
 
 ### 3. Install Dependencies
 Run the following command in the root folder of the repository:
@@ -153,12 +177,15 @@ bun install
 ```
 
 ### 4. Database Initialization
-Run Prisma migrations to set up the PostgreSQL database schemas for `Interview` and `Question` records:
+Apply the migrations (recommended, creates the interview configuration tables):
 
 ```bash
 cd apps/backend
-bunx prisma db push
+bunx prisma migrate deploy
+bunx prisma generate
 ```
+
+`bunx prisma db push` also works for a throwaway local database. If your database was originally created with `db push`, baseline it first with `bunx prisma migrate resolve --applied 20260614082459_init`.
 
 ### 5. Running the Application
 From the repository root, start both the backend and frontend dev servers concurrently:

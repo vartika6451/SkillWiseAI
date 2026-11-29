@@ -10,6 +10,8 @@ import {
   Activity, Copy, Terminal, Layers, Camera, CameraOff
 } from "lucide-react";
 import { toast } from "sonner";
+import type { InterviewPlan, SavedConfiguration } from "@/lib/interviewConfigForm";
+import { buildPlannedPrompt } from "@/lib/interviewPrompt";
 
 interface QuestionLog {
   role: "user" | "assistant";
@@ -25,6 +27,10 @@ export function Interview() {
   const [loading, setLoading] = useState(true);
   const [githubData, setGithubData] = useState<any>(null);
   const [resumeData, setResumeData] = useState<any>(null);
+  // Interview configuration and AI-generated plan (null for interviews created before configuration existed)
+  const [interviewConfig, setInterviewConfig] = useState<SavedConfiguration | null>(null);
+  const plan: InterviewPlan | null = interviewConfig?.plan ?? null;
+  const maxQuestions = plan?.questionCount ?? 7;
   const [status, setStatus] = useState<"idle" | "greeting" | "listening" | "processing" | "speaking" | "assessing" | "completed">("idle");
   const [history, setHistory] = useState<QuestionLog[]>([]);
   const [transcript, setTranscript] = useState("");
@@ -433,6 +439,14 @@ export function Interview() {
         setLoading(true);
         const res = await axios.get(`${API_BASE_URL}/api/v1/interview/${id}`);
         if (res.data) {
+          // Interviews must be configured before they start.
+          if (res.data.status === "Pre" && !res.data.configuration) {
+            navigate(`/interview/${id}/setup`, { replace: true });
+            return;
+          }
+          if (res.data.configuration) {
+            setInterviewConfig(res.data.configuration);
+          }
           if (res.data.githubMetaData) {
             try {
               const parsedGithub = JSON.parse(res.data.githubMetaData);
@@ -539,7 +553,10 @@ export function Interview() {
       welcomeMessage += `I see projects like ${topRepos} in your profile. `;
     }
     
-    welcomeMessage += "Let's kick off the interview. To start, please introduce yourself and outline a challenging technical project you worked on recently.";
+    const openingQuestion = plan?.initialQuestions[0]?.question;
+    welcomeMessage += openingQuestion
+      ? `Let's kick off the interview. ${openingQuestion}`
+      : "Let's kick off the interview. To start, please introduce yourself and outline a challenging technical project you worked on recently.";
 
     setHistory([{
       role: "assistant",
@@ -637,8 +654,8 @@ export function Interview() {
       }
     };
 
-    // Limit interview to 7 questions
-    const MAX_QUESTIONS = 7;
+    // Question limit comes from the interview plan (7 for interviews without one)
+    const MAX_QUESTIONS = maxQuestions;
     if (nextCount >= MAX_QUESTIONS) {
       await saveQuestion();
       setIsAnalyzingFace(false);
@@ -654,7 +671,16 @@ export function Interview() {
       const isResumeQuestion = resumeData && nextCount > 4; // Questions 6 & 7 (when nextCount is 5 and 6)
       
       let fullPrompt = "";
-      if (isResumeQuestion) {
+      if (interviewConfig && plan) {
+        fullPrompt = buildPlannedPrompt({
+          configuration: interviewConfig,
+          plan,
+          questionNumber: nextCount + 1,
+          history: updatedHistory,
+          githubSummary: githubData ? githubMetaText : null,
+          resumeSummary: resumeData ? resumeMetaText : null,
+        });
+      } else if (isResumeQuestion) {
         fullPrompt = `You are a professional, friendly, and expert tech interviewer. 
 We are interviewing a candidate based on their Resume details: ${resumeMetaText}
 
@@ -705,7 +731,7 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
         "What would you say was the biggest design tradeoff or technical compromise you had to make in your project's architecture?",
         "Excellent. To conclude, do you have any questions for me, or is there anything else about your experience you'd like to highlight?"
       ];
-      const fallbackText = fallbackQuestions[nextCount] || fallbackQuestions[1] || "";
+      const fallbackText = plan?.initialQuestions[nextCount]?.question || fallbackQuestions[nextCount] || fallbackQuestions[1] || "";
 
       const nextQuestion = response.data.text || fallbackText;
       const emotion = response.data.emotion || "Neutral";
@@ -746,7 +772,7 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
         "What would you say was the biggest design tradeoff or technical compromise you had to make in your project's architecture?",
         "Excellent. To conclude, do you have any questions for me, or is there anything else about your experience you'd like to highlight?"
       ];
-      const fallbackText = fallbackQuestions[nextCount] || fallbackQuestions[1] || "";
+      const fallbackText = plan?.initialQuestions[nextCount]?.question || fallbackQuestions[nextCount] || fallbackQuestions[1] || "";
       
       // Fallback save
       await saveQuestion();
@@ -1535,7 +1561,7 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
                 <ul className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-bold text-stone-700">
                   <li className="flex items-center gap-2 bg-[#e6e4d5] border border-[#121212]/10 p-2.5 rounded-lg">
                     <span className="text-[#b83804]">•</span>
-                    <span>7 Personalized Questions</span>
+                    <span>{maxQuestions} Personalized Questions</span>
                   </li>
                   <li className="flex items-center gap-2 bg-[#e6e4d5] border border-[#121212]/10 p-2.5 rounded-lg">
                     <span className="text-[#b83804]">•</span>

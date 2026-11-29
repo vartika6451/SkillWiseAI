@@ -6,7 +6,8 @@
   "scripts": {
   "dev": "bun --hot index.ts",
   "start": "bun index.ts",
-  "build": "echo backend-build"
+  "build": "echo backend-build",
+  "test": "bun test"
 },
   "devDependencies": {
     "@types/bun": "latest",
