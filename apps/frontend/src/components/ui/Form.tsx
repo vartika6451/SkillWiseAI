@@ -175,11 +175,11 @@ export function Form() {
       });
       const interviewId = response.data.id;
       if (interviewId) {
-        toast.success("Successfully processed profile & resume! Launching interview...", {
+        toast.success("Profile processed. Next, configure your interview.", {
           description: `Loaded profile for ${username}`
         });
         setTimeout(() => {
-          navigate(`/interview/${interviewId}`);
+          navigate(`/interview/${interviewId}/setup`);
         }, 1500);
       } else {
         toast.error("Failed to initialize interview session.");

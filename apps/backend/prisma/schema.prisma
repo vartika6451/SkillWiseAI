@@ -14,7 +14,8 @@ model User {
   githubUrl   String?
   linkedinUrl String?
 
-  interviews  Interview[]
+  interviews     Interview[]
+  configurations InterviewConfiguration[]
 
   createdAt   DateTime    @default(now())
   updatedAt   DateTime    @updatedAt
@@ -31,6 +32,9 @@ model Interview {
   githubMetaData String?
   resumeMetaData String?
 
+  configurationId String?
+  configuration   InterviewConfiguration? @relation(fields: [configurationId], references: [id])
+
   status      InterviewStatus @default(PENDING)
 
   createdAt   DateTime @default(now())
@@ -38,6 +42,36 @@ model Interview {
 
   questions   Question[]
   assessment  String?
+
+  @@index([configurationId])
+}
+
+model InterviewConfiguration {
+  id              String              @id @default(cuid())
+
+  userId          String?
+  user            User?               @relation(fields: [userId], references: [id])
+
+  targetRole      TargetRole
+  experienceLevel ExperienceLevel
+  interviewType   InterviewType
+  difficulty      InterviewDifficulty
+  durationMinutes Int
+  technologies    String[]
+
+  // Number of questions derived from interview type and duration.
+  questionCount   Int
+  // AI-generated plan: topics, initial questions, difficulty progression, follow-up strategy.
+  plan            Json?
+  // Configuration metadata: custom technologies, plan model, profile context used.
+  metadata        Json?
+
+  interviews      Interview[]
+
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@index([userId])
 }
 
 model Question {
@@ -58,4 +92,41 @@ enum InterviewStatus {
   PENDING
   IN_PROGRESS
   COMPLETED
+}
+
+enum TargetRole {
+  SDE_INTERN
+  FRONTEND_DEVELOPER
+  BACKEND_DEVELOPER
+  FULL_STACK_DEVELOPER
+  JAVA_DEVELOPER
+  PYTHON_DEVELOPER
+  DATA_ANALYST
+  DEVOPS_ENGINEER
+  SYSTEM_DESIGN_ENGINEER
+}
+
+enum ExperienceLevel {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+}
+
+enum InterviewType {
+  DSA
+  TECHNICAL_FUNDAMENTALS
+  FRONTEND_DEVELOPMENT
+  BACKEND_DEVELOPMENT
+  FULL_STACK_DEVELOPMENT
+  SYSTEM_DESIGN
+  HR_BEHAVIORAL
+  PROJECT_DISCUSSION
+  MIXED_TECHNICAL
+}
+
+enum InterviewDifficulty {
+  EASY
+  MEDIUM
+  HARD
+  ADAPTIVE
 }
