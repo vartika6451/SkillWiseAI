@@ -9,7 +9,7 @@ import {
 import { parseInterviewConfiguration, type InterviewConfigurationData } from "./schema";
 
 /** Interview statuses in which the configuration may still be changed. */
-const CONFIGURABLE_STATUSES = ["Pre", "PENDING"];
+const CONFIGURABLE_STATUSES = ["Pre", "PENDING", "CREATED"];
 
 export interface InterviewRecord {
     id: string;
@@ -59,7 +59,7 @@ export interface StoredConfiguration {
 /** Persistence port. The Prisma implementation lives in store.ts. */
 export interface ConfigStore {
     findInterview(id: string): Promise<InterviewRecord | null>;
-    /** Saves the configuration, links it to the interview and moves the interview to PENDING, atomically. */
+    /** Saves the configuration, links it to the interview and moves the interview to CREATED, atomically. */
     saveConfiguration(args: SaveConfigurationArgs): Promise<StoredConfiguration>;
 }
 

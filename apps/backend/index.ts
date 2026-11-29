@@ -7,6 +7,9 @@ import { ai } from "./gemini";
 import { createInterviewConfigRouter } from "./interview-config/routes";
 import { createPrismaConfigStore } from "./interview-config/store";
 import { generateJsonWithGemini } from "./lib/gemini-json";
+import { InterviewOrchestrator } from "./interview-engine/orchestrator";
+import { createPrismaEngineStore } from "./interview-engine/prisma-store";
+import { createInterviewEngineRouter } from "./interview-engine/routes";
 import dotenv from "dotenv";
 import fs from "fs";
 import path from "path";
@@ -65,6 +68,16 @@ app.use(
         store: createPrismaConfigStore(prisma),
         generateJson: generateJsonWithGemini,
     }),
+);
+app.use(
+    "/api/v1",
+    createInterviewEngineRouter(
+        new InterviewOrchestrator({
+            store: createPrismaEngineStore(prisma),
+            generateJson: generateJsonWithGemini,
+            aiTimeoutMs: Number(process.env.AI_TIMEOUT_MS) || undefined,
+        }),
+    ),
 );
 
 app.get("/test", (req, res) => {
@@ -597,7 +610,7 @@ app.post("/api/v1/interview/:id/assess", async (req, res) => {
         console.log(`Generating assessment for interview: ${id}`);
         const interview = await prisma.interview.findUnique({
             where: { id },
-            include: { questions: true }
+            include: { questions: { orderBy: { createdAt: "asc" } } }
         });
         if (!interview) {
             return res.status(404).json({ message: "Interview not found" });
@@ -800,6 +813,8 @@ function listRoutes(expressApp: express.Express) {
         console.log("  [GET]  /test");
         console.log("  [GET]  /api/v1/interview-config/options");
         console.log("  [PUT]  /api/v1/interview/:interviewId/configuration");
+        console.log("  [GET]  /api/v1/interview/:interviewId/session");
+        console.log("  [POST] /api/v1/interview/:interviewId/{start,answer,pause,resume,end,cancel}");
         console.log("  [POST] /chat");
         console.log("  [POST] /api/v1/pre-interview");
         console.log("  [GET]  /api/v1/interview/:id");

@@ -11,7 +11,21 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import type { InterviewPlan, SavedConfiguration } from "@/lib/interviewConfigForm";
-import { buildPlannedPrompt } from "@/lib/interviewPrompt";
+import {
+  engineApi,
+  submitAnswerWithRetry,
+  type EngineRequestError,
+} from "@/lib/interviewEngine";
+import {
+  describeFailure,
+  sessionToChat,
+  type AnswerOutcome,
+  type EngineQuestion,
+  type EngineSession,
+  type TimerSnapshot,
+} from "@/lib/interviewEngineLogic";
+import { useRemainingSeconds, type TimerReading } from "@/lib/useRemainingSeconds";
+import { SessionBar, type VoiceState } from "@/components/interview/SessionBar";
 
 interface QuestionLog {
   role: "user" | "assistant";
@@ -30,8 +44,16 @@ export function Interview() {
   // Interview configuration and AI-generated plan (null for interviews created before configuration existed)
   const [interviewConfig, setInterviewConfig] = useState<SavedConfiguration | null>(null);
   const plan: InterviewPlan | null = interviewConfig?.plan ?? null;
-  const maxQuestions = plan?.questionCount ?? 7;
-  const [status, setStatus] = useState<"idle" | "greeting" | "listening" | "processing" | "speaking" | "assessing" | "completed">("idle");
+  // Interviews with a plan are run by the server-side adaptive engine. Older interviews keep the fixed 7-question flow.
+  const engineMode = Boolean(plan);
+  const [engineSession, setEngineSession] = useState<EngineSession | null>(null);
+  const [currentQuestion, setCurrentQuestion] = useState<EngineQuestion | null>(null);
+  const [timerReading, setTimerReading] = useState<TimerReading | null>(null);
+  const remainingSeconds = useRemainingSeconds(timerReading);
+  const pausedRef = useRef(false);
+  const [status, setStatus] = useState<"idle" | "greeting" | "listening" | "processing" | "speaking" | "paused" | "assessing" | "completed">("idle");
+  const statusRef = useRef(status);
+  statusRef.current = status;
   const [history, setHistory] = useState<QuestionLog[]>([]);
   const [transcript, setTranscript] = useState("");
   const [isMuted, setIsMuted] = useState(false);
@@ -447,6 +469,25 @@ export function Interview() {
           if (res.data.configuration) {
             setInterviewConfig(res.data.configuration);
           }
+          if (res.data.configuration?.plan && id) {
+            try {
+              const session = await engineApi.getSession(id);
+              setEngineSession(session);
+              if (session.timer) setTimerReading({ timer: session.timer, receivedAt: Date.now() });
+            } catch (sessionErr) {
+              console.error("Error loading interview progress:", sessionErr);
+              toast.error("Could not load interview progress.");
+            }
+          }
+          if (res.data.assessment) {
+            // A finished interview shows its stored report instead of the start screen.
+            try {
+              setAssessment(JSON.parse(res.data.assessment));
+              setStatus("completed");
+            } catch {
+              // Ignore a malformed stored report.
+            }
+          }
           if (res.data.githubMetaData) {
             try {
               const parsedGithub = JSON.parse(res.data.githubMetaData);
@@ -513,12 +554,14 @@ export function Interview() {
 
     utterance.onend = () => {
       console.log("Finished speaking question");
+      if (pausedRef.current) return;
       setStatus("listening");
       onDone();
     };
 
     utterance.onerror = (e) => {
       console.error("Speech synthesis error:", e);
+      if (pausedRef.current) return;
       setStatus("listening");
       onDone();
     };
@@ -526,37 +569,47 @@ export function Interview() {
     speechSynthesis.speak(utterance);
   };
 
-  // Start the interview with greeting
-  const startInterview = async () => {
-    stopPrepMedia();
-    setErrorText("");
-    setStatus("greeting");
-    
-    // Automatically start camera for expression coaching when interview starts
-    startCamera();
-    
+  // Greeting shown when the interview starts. The opening question is added when the server provides one.
+  const buildWelcomeMessage = (openingQuestion?: string) => {
     const isArray = Array.isArray(githubData);
     const firstRepo = isArray ? githubData[0] : null;
-    const login = isArray 
-      ? (firstRepo?.url ? firstRepo.url.split("github.com/")[1]?.split("/")[0] : null) 
+    const login = isArray
+      ? (firstRepo?.url ? firstRepo.url.split("github.com/")[1]?.split("/")[0] : null)
       : (githubData?.login || null);
-    
+
     let welcomeMessage = "Hello! I am your AI Technical Interviewer. ";
     if (login) {
       welcomeMessage += `I have analyzed the GitHub profile for ${login}. `;
     } else {
       welcomeMessage += "I have analyzed your GitHub profile and code repositories. ";
     }
-    
+
     if (isArray && githubData.length > 0) {
       const topRepos = githubData.slice(0, 2).map((r: any) => r.name).join(" and ");
       welcomeMessage += `I see projects like ${topRepos} in your profile. `;
     }
-    
-    const openingQuestion = plan?.initialQuestions[0]?.question;
+
     welcomeMessage += openingQuestion
       ? `Let's kick off the interview. ${openingQuestion}`
       : "Let's kick off the interview. To start, please introduce yourself and outline a challenging technical project you worked on recently.";
+    return welcomeMessage;
+  };
+
+  // Start the interview with greeting
+  const startInterview = async () => {
+    if (engineMode) {
+      await startEngineInterview();
+      return;
+    }
+
+    stopPrepMedia();
+    setErrorText("");
+    setStatus("greeting");
+
+    // Automatically start camera for expression coaching when interview starts
+    startCamera();
+
+    const welcomeMessage = buildWelcomeMessage();
 
     setHistory([{
       role: "assistant",
@@ -569,9 +622,208 @@ export function Interview() {
     });
   };
 
+  // ---------------------------------------------------------------------------
+  // Adaptive engine (interviews with a plan). The server owns state, timing and questions.
+  // ---------------------------------------------------------------------------
+
+  const applyTimer = (timer: TimerSnapshot | null) => {
+    if (timer) setTimerReading({ timer, receivedAt: Date.now() });
+  };
+
+  const enterPausedState = () => {
+    pausedRef.current = true;
+    recognitionRef.current?.abort();
+    if (speechSynthesis) speechSynthesis.cancel();
+    setTranscript("");
+    setStatus("paused");
+  };
+
+  /** Shows the question the server says is waiting, or resubmits an answer the server saved but could not finish. */
+  const continueFromSession = async (session: EngineSession) => {
+    setEngineSession(session);
+    applyTimer(session.timer);
+    setCurrentQuestion(session.currentQuestion);
+
+    if (session.pendingAnswer && id) {
+      setStatus("processing");
+      try {
+        const outcome = await submitAnswerWithRetry(id, session.pendingAnswer);
+        handleEngineOutcome(outcome, speechMetricsList);
+      } catch (err) {
+        setErrorText(describeFailure(err as EngineRequestError));
+        setStatus("listening");
+      }
+      return;
+    }
+
+    if (session.currentQuestion) {
+      speakText(session.currentQuestion.question, () => startListening());
+    } else {
+      setStatus("listening");
+    }
+  };
+
+  const startEngineInterview = async () => {
+    if (!id) return;
+    stopPrepMedia();
+    setErrorText("");
+    setStatus("greeting");
+    startCamera();
+
+    try {
+      let session = engineSession ?? (await engineApi.getSession(id));
+      if (session.status === "CANCELLED") {
+        toast.error("This interview was cancelled.");
+        navigate("/");
+        return;
+      }
+      if (session.status === "COMPLETED") {
+        triggerAssessment(speechMetricsList);
+        return;
+      }
+
+      const isResume = session.status === "IN_PROGRESS" || session.status === "PAUSED";
+      if (session.status === "CREATED") session = await engineApi.start(id);
+      else if (session.status === "PAUSED") session = await engineApi.resume(id);
+      pausedRef.current = false;
+
+      if (isResume) {
+        // Interrupted interview: restore the transcript and continue where it stopped.
+        setHistory(sessionToChat(session));
+        toast.info("Welcome back. Continuing your interview.");
+        await continueFromSession(session);
+        return;
+      }
+
+      const opening = session.currentQuestion?.question ?? "";
+      const welcomeMessage = buildWelcomeMessage(opening);
+      setEngineSession(session);
+      applyTimer(session.timer);
+      setCurrentQuestion(session.currentQuestion);
+      setHistory([{ role: "assistant", text: welcomeMessage, timestamp: new Date() }]);
+      speakText(welcomeMessage, () => startListening());
+    } catch (err) {
+      const message = describeFailure(err as EngineRequestError);
+      setErrorText(message);
+      toast.error(message);
+      setStatus("idle");
+    }
+  };
+
+  /** Applies the server's reply to an answer: show the next question, pause, or finish. */
+  const handleEngineOutcome = (outcome: AnswerOutcome, metrics: any[]) => {
+    setIsAnalyzingFace(false);
+    applyTimer(outcome.timer);
+
+    if (outcome.visual) {
+      setDetectedEmotion(outcome.visual.emotion);
+      setEyeContactQuality(outcome.visual.eyeContact);
+      setVisualGuidance(outcome.visual.guidance);
+    }
+
+    if (outcome.completed) {
+      setCurrentQuestion(null);
+      toast.info("Interview complete. Preparing your assessment.");
+      triggerAssessment(metrics);
+      return;
+    }
+    if (outcome.status === "PAUSED") {
+      enterPausedState();
+      return;
+    }
+
+    const next = outcome.question;
+    if (next) {
+      setCurrentQuestion(next);
+      setHistory((prev) => [...prev, { role: "assistant", text: next.question, timestamp: new Date() }]);
+      speakText(next.question, () => startListening());
+    } else {
+      setStatus("listening");
+    }
+  };
+
+  const submitViaEngine = async (
+    answerText: string,
+    metric: { durationSeconds: number; wordCount: number; wpm: number; hesitations: number },
+    snapshot: string | null,
+    metrics: any[],
+  ) => {
+    if (!id || !currentQuestion) {
+      setIsAnalyzingFace(false);
+      toast.error("There is no active question. Please reload the page.");
+      setStatus("listening");
+      return;
+    }
+
+    try {
+      const outcome = await submitAnswerWithRetry(id, {
+        questionId: currentQuestion.id,
+        answer: answerText,
+        speechMetrics: metric,
+        image: snapshot ?? undefined,
+      });
+      handleEngineOutcome(outcome, metrics);
+    } catch (err) {
+      const failure = err as EngineRequestError;
+      setIsAnalyzingFace(false);
+      // Take the answer back out of the transcript and put it in the text box so it can be sent again.
+      // Sending the same answer again is safe: the server never creates two questions for one answer.
+      setHistory((prev) => prev.slice(0, -1));
+      setSpeechMetricsList((prev) => prev.slice(0, -1));
+      setManualInput(answerText);
+      const message = describeFailure(failure);
+      setErrorText(message);
+      toast.error(message);
+
+      if (failure.code === "INTERVIEW_COMPLETED") {
+        triggerAssessment(speechMetricsList);
+      } else if (failure.code === "INTERVIEW_PAUSED") {
+        enterPausedState();
+      } else {
+        setStatus("listening");
+      }
+    }
+  };
+
+  const handlePause = async () => {
+    if (!id || status === "processing") return;
+    try {
+      const session = await engineApi.pause(id);
+      setEngineSession(session);
+      applyTimer(session.timer);
+      enterPausedState();
+    } catch (err) {
+      toast.error(describeFailure(err as EngineRequestError));
+    }
+  };
+
+  const handleResume = async () => {
+    if (!id) return;
+    try {
+      const session = await engineApi.resume(id);
+      pausedRef.current = false;
+      setErrorText("");
+      await continueFromSession(session);
+    } catch (err) {
+      toast.error(describeFailure(err as EngineRequestError));
+    }
+  };
+
+  // Pause the server clock when the tab is closed, so an interrupted interview does not run out of time.
+  useEffect(() => {
+    if (!engineMode || !id) return;
+    const onPageHide = () => {
+      if (["speaking", "listening", "processing", "greeting"].includes(statusRef.current)) {
+        engineApi.pauseOnExit(id);
+      }
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, [engineMode, id]);
+
   // Start Voice Capture
   const startListening = () => {
-    if (!recognitionRef.current) return;
+    if (!recognitionRef.current || pausedRef.current) return;
     setErrorText("");
     listeningStartTime.current = Date.now();
     try {
@@ -630,6 +882,11 @@ export function Interview() {
     const updatedMetrics = [...speechMetricsList, currentMetric];
     setSpeechMetricsList(updatedMetrics);
 
+    if (engineMode) {
+      await submitViaEngine(finalAnswerText, currentMetric, snapshot, updatedMetrics);
+      return;
+    }
+
     const nextCount = questionCount + 1;
     setQuestionCount(nextCount);
 
@@ -654,8 +911,8 @@ export function Interview() {
       }
     };
 
-    // Question limit comes from the interview plan (7 for interviews without one)
-    const MAX_QUESTIONS = maxQuestions;
+    // Limit interview to 7 questions
+    const MAX_QUESTIONS = 7;
     if (nextCount >= MAX_QUESTIONS) {
       await saveQuestion();
       setIsAnalyzingFace(false);
@@ -671,16 +928,7 @@ export function Interview() {
       const isResumeQuestion = resumeData && nextCount > 4; // Questions 6 & 7 (when nextCount is 5 and 6)
       
       let fullPrompt = "";
-      if (interviewConfig && plan) {
-        fullPrompt = buildPlannedPrompt({
-          configuration: interviewConfig,
-          plan,
-          questionNumber: nextCount + 1,
-          history: updatedHistory,
-          githubSummary: githubData ? githubMetaText : null,
-          resumeSummary: resumeData ? resumeMetaText : null,
-        });
-      } else if (isResumeQuestion) {
+      if (isResumeQuestion) {
         fullPrompt = `You are a professional, friendly, and expert tech interviewer. 
 We are interviewing a candidate based on their Resume details: ${resumeMetaText}
 
@@ -731,7 +979,7 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
         "What would you say was the biggest design tradeoff or technical compromise you had to make in your project's architecture?",
         "Excellent. To conclude, do you have any questions for me, or is there anything else about your experience you'd like to highlight?"
       ];
-      const fallbackText = plan?.initialQuestions[nextCount]?.question || fallbackQuestions[nextCount] || fallbackQuestions[1] || "";
+      const fallbackText = fallbackQuestions[nextCount] || fallbackQuestions[1] || "";
 
       const nextQuestion = response.data.text || fallbackText;
       const emotion = response.data.emotion || "Neutral";
@@ -772,7 +1020,7 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
         "What would you say was the biggest design tradeoff or technical compromise you had to make in your project's architecture?",
         "Excellent. To conclude, do you have any questions for me, or is there anything else about your experience you'd like to highlight?"
       ];
-      const fallbackText = plan?.initialQuestions[nextCount]?.question || fallbackQuestions[nextCount] || fallbackQuestions[1] || "";
+      const fallbackText = fallbackQuestions[nextCount] || fallbackQuestions[1] || "";
       
       // Fallback save
       await saveQuestion();
@@ -830,7 +1078,20 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
   };
 
   // Finish Interview
-  const finishInterview = () => {
+  const finishInterview = async () => {
+    if (engineMode && id) {
+      if (!window.confirm("End the interview now? Your answers so far will be assessed.")) return;
+      try {
+        await engineApi.end(id);
+      } catch (err) {
+        const failure = err as EngineRequestError;
+        // A 409 means the interview was already finished elsewhere, so continue to the assessment.
+        if (failure.status !== 409) {
+          toast.error(describeFailure(failure));
+          return;
+        }
+      }
+    }
     if (recognitionRef.current) {
       recognitionRef.current.abort();
     }
@@ -1561,7 +1822,7 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
                 <ul className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-bold text-stone-700">
                   <li className="flex items-center gap-2 bg-[#e6e4d5] border border-[#121212]/10 p-2.5 rounded-lg">
                     <span className="text-[#b83804]">•</span>
-                    <span>{maxQuestions} Personalized Questions</span>
+                    <span>{engineMode ? "Adaptive questions based on your answers" : "7 Personalized Questions"}</span>
                   </li>
                   <li className="flex items-center gap-2 bg-[#e6e4d5] border border-[#121212]/10 p-2.5 rounded-lg">
                     <span className="text-[#b83804]">•</span>
@@ -1599,7 +1860,9 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
                 className="w-full sm:w-auto bg-[#b83804] hover:bg-[#962d03] border-2 border-[#121212] text-white shadow-md rounded-2xl px-12 py-7 text-lg font-black flex items-center justify-center gap-3 hover:scale-[1.03] active:scale-[0.97] transition-all cursor-pointer mt-2"
               >
                 <Play className="h-5 w-5 fill-current" />
-                Start Voice Interview
+                {engineSession && (engineSession.status === "IN_PROGRESS" || engineSession.status === "PAUSED")
+                  ? "Resume Interview"
+                  : "Start Voice Interview"}
               </Button>
             </Card>
           </section>
@@ -1617,7 +1880,17 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
       <header className="w-full max-w-5xl flex justify-between items-center mt-2 mb-6 z-10 relative shrink-0">
         <Button 
           variant="ghost" 
-          onClick={() => navigate("/")}
+          onClick={async () => {
+            // Keep the clock from running while the candidate is away.
+            if (engineMode && id && ["speaking", "listening", "processing", "greeting"].includes(status)) {
+              try {
+                await engineApi.pause(id);
+              } catch {
+                // Leaving still works if the pause request fails; the page-hide handler retries.
+              }
+            }
+            navigate("/");
+          }}
           className="text-[#121212]/80 hover:text-[#b83804] hover:bg-white/20 border border-transparent hover:border-[#121212] gap-2 rounded-xl transition-all"
         >
           <ArrowLeft className="h-4 w-4" />
@@ -1640,6 +1913,28 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
           </Button>
         </div>
       </header>
+
+      {engineMode && (
+        <SessionBar
+          question={currentQuestion}
+          questionNumber={engineSession ? Math.max(engineSession.questionNumber, currentQuestion?.sequence ?? 0) : currentQuestion?.sequence ?? 1}
+          remainingSeconds={remainingSeconds}
+          timeUp={remainingSeconds !== null && remainingSeconds <= 0}
+          paused={status === "paused"}
+          voiceState={
+            (status === "speaking" ? "ai-speaking"
+              : status === "listening" ? "candidate-listening"
+              : status === "processing" ? "processing"
+              : status === "paused" ? "paused"
+              : "idle") as VoiceState
+          }
+          candidateSpeaking={status === "listening" && transcript.length > 0}
+          busy={status === "processing"}
+          onPause={handlePause}
+          onResume={handleResume}
+          onEnd={finishInterview}
+        />
+      )}
 
       <main className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-8 z-10 flex-1 min-h-0 relative">
         <section className="lg:col-span-5 flex flex-col gap-6 h-full min-h-0">
@@ -1824,7 +2119,21 @@ Keep your response short (2-3 sentences), professional, and encouraging.`;
                   </div>
                 )}
 
-                {status !== "completed" ? (
+                {status === "paused" ? (
+                  <div className="text-center py-4 flex flex-col items-center gap-3" role="status">
+                    <h3 className="font-extrabold text-[#121212] text-lg">Interview paused</h3>
+                    <p className="text-xs text-stone-750 max-w-sm font-semibold">
+                      The timer is stopped. Resume when you are ready and the current question will be read again.
+                    </p>
+                    <Button
+                      onClick={handleResume}
+                      className="px-6 py-2.5 text-xs font-bold rounded-xl bg-[#b83804] hover:bg-[#962d03] border border-[#121212] text-white shadow-xs gap-2"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" />
+                      Resume interview
+                    </Button>
+                  </div>
+                ) : status !== "completed" ? (
                   <div className="flex flex-col items-center gap-4 w-full">
                     <div className="flex items-center gap-6">
                       

@@ -263,8 +263,15 @@ export class PlanGenerationError extends Error {
     }
 }
 
+export interface GenerateOptions {
+    /** Optional image attached to the prompt (base64 without the data-URL prefix). */
+    image?: { mimeType: string; data: string };
+    /** Per-call time limit in milliseconds. */
+    timeoutMs?: number;
+}
+
 /** Calls the model and returns raw text. Implemented with Gemini in lib/gemini-json.ts. */
-export type GenerateJson = (prompt: string) => Promise<{ text: string; model: string }>;
+export type GenerateJson = (prompt: string, options?: GenerateOptions) => Promise<{ text: string; model: string }>;
 
 export interface GeneratePlanInput {
     config: InterviewConfigurationData;

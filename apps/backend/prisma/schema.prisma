@@ -43,6 +43,14 @@ model Interview {
   questions   Question[]
   assessment  String?
 
+  // Interview clock, controlled by the server. elapsedSeconds is the time accumulated
+  // while the interview was running; resumedAt is when the clock last started (null while
+  // paused or not running).
+  startedAt      DateTime?
+  endedAt        DateTime?
+  elapsedSeconds Int       @default(0)
+  resumedAt      DateTime?
+
   @@index([configurationId])
 }
 
@@ -85,13 +93,67 @@ model Question {
   feedback      String?
 
   createdAt     DateTime @default(now())
+
+  // Adaptive engine fields. Rows saved by the legacy flow have a null sequence.
+  sequence         Int?
+  topic            String?
+  difficulty       QuestionDifficulty?
+  questionType     QuestionType?
+  expectedConcepts String[]            @default([])
+  reason           String?
+  answeredAt       DateTime?
+
+  evaluation       AnswerEvaluation?
+
+  // A sequence number can only be used once per interview, so two concurrent requests
+  // can never create two "next" questions for the same answer.
+  @@unique([interviewId, sequence])
+}
+
+model AnswerEvaluation {
+  id         String   @id @default(cuid())
+  questionId String   @unique
+  question   Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  // 0-100 scores
+  relevance          Int
+  correctness        Int
+  completeness       Int
+  explanationQuality Int
+
+  correctConcepts     String[] @default([])
+  incorrectConcepts   String[] @default([])
+  missingConcepts     String[] @default([])
+  followUpNeeded      Boolean
+  recommendedFollowUp String?
+  summary             String?
+
+  model     String
+  createdAt DateTime @default(now())
 }
 
 enum InterviewStatus {
   Pre
   PENDING
+  CREATED
   IN_PROGRESS
+  PAUSED
   COMPLETED
+  CANCELLED
+}
+
+enum QuestionDifficulty {
+  EASY
+  MEDIUM
+  HARD
+}
+
+enum QuestionType {
+  OPENING
+  FOLLOW_UP
+  CLARIFICATION
+  SIMPLIFICATION
+  NEW_TOPIC
 }
 
 enum TargetRole {
