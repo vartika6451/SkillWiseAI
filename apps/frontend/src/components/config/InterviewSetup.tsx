@@ -95,7 +95,7 @@ export function InterviewSetup() {
       .then(([options, setup]) => {
         if (cancelled) return;
 
-        if (setup.status === "IN_PROGRESS" || setup.status === "COMPLETED" || setup.savedQuestionCount > 0) {
+        if (["IN_PROGRESS", "PAUSED", "COMPLETED", "CANCELLED"].includes(setup.status) || setup.savedQuestionCount > 0) {
           toast.info("This interview has already started.");
           navigate(`/interview/${id}`, { replace: true });
           return;

@@ -128,6 +128,40 @@ Data is stored in the `InterviewConfiguration` table and linked from `Interview.
 
 ---
 
+## 🧠 Adaptive Interview Engine
+
+Interviews that have a plan are run by the backend (`apps/backend/interview-engine/`). The browser shows state and sends answers; the server decides what is asked next and when the interview ends. Interviews created before the setup step keep the old fixed 7-question flow.
+
+**For every answer the server:**
+1. Stores the answer once (a repeated or simultaneous submission never creates a second question).
+2. Asks Gemini to evaluate it and stores an `AnswerEvaluation`: relevance, correctness, completeness and explanation quality (0-100), plus correct, incorrect and missing concepts and a recommended follow-up.
+3. Applies a deterministic difficulty policy to the evaluation:
+
+| Answer | Next question |
+| :--- | :--- |
+| Strong (correct, complete, well explained) | Follow-up on the same topic, one difficulty level higher |
+| Partially correct | Clarification at the same difficulty |
+| Incorrect | Simpler, more conceptual follow-up, one level lower |
+| Off topic | Rephrased question at the same difficulty |
+| Struggling on 3 answers in a row | New topic at a lower difficulty |
+| Topic asked 3 times, mastered at the top level, or clarified twice | New topic (the same concept is not tested repeatedly) |
+
+   Difficulty always stays inside the range allowed by the configured difficulty. Timing, pauses and speaking speed never change a score or the difficulty.
+4. Asks Gemini for the next question with the full context (role, level, type, difficulty, previous questions and answers, covered topics, performance so far, remaining time) and validates the JSON. A repeated question, or staying on a topic when a switch is required, is rejected and regenerated.
+
+**State and time.** States are `CREATED`, `IN_PROGRESS`, `PAUSED`, `COMPLETED` and `CANCELLED`. The clock runs on the server and stops while paused. The interview has no fixed question count: it ends when too little time is left for another question, or at a hard cap of twice the planned number of questions (maximum 20). Answers to paused, completed or cancelled interviews are rejected. Closing the tab sends a best-effort pause request so the clock does not keep running, and reopening the interview restores the transcript and continues from the current question.
+
+**Reliability.** Gemini calls are retried at most 3 times per step with backoff, under a 50 second budget. Rate limits, timeouts and invalid JSON return a retryable `503` or `502` and the answer stays saved. Sending the same answer again continues from the first step that is not yet stored, so nothing is evaluated or generated twice.
+
+| Method | Endpoint | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/interview/:id/session` | State, timer, current question and history. Used to resume. |
+| `POST` | `/api/v1/interview/:id/start` | Start; returns the opening question from the plan. |
+| `POST` | `/api/v1/interview/:id/answer` | Body `{ questionId, answer, speechMetrics?, image? }`. Returns the next question or completion. |
+| `POST` | `/api/v1/interview/:id/pause` `resume` `end` `cancel` | State transitions. Repeating one is safe. |
+
+---
+
 ## 📁 Repository Structure
 
 This monorepo is managed by [Turborepo](https://turbo.build/) and [Bun](https://bun.sh/):
@@ -165,6 +199,7 @@ Copy `apps/backend/.env.example` to `apps/backend/.env` and fill in the values:
 | `GEMINI_API_KEY` | Yes | Google Gemini API key for plans, questions, assessments and resume parsing. |
 | `GEMINI_MODELS` | No | Comma-separated models tried in order for interview plans. Default `gemini-2.5-flash,gemini-2.0-flash`. |
 | `GITHUB_TOKEN` | No | Raises the GitHub API limit from 60 to 5,000 requests per hour. |
+| `AI_TIMEOUT_MS` | No | Time limit for one Gemini call during an interview. Default `20000`. |
 | `PORT` | No | API server port. Default `3001`. |
 
 The frontend reads `VITE_BACKEND_URL` (default `http://localhost:3001`).

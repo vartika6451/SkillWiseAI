@@ -53,7 +53,7 @@ export function createPrismaConfigStore(prisma: PrismaClient): ConfigStore {
 
                 await tx.interview.update({
                     where: { id: args.interviewId },
-                    data: { configurationId: configuration.id, status: "PENDING" },
+                    data: { configurationId: configuration.id, status: "CREATED" },
                 });
 
                 return configuration;
